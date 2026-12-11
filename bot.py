@@ -4,15 +4,17 @@ import os
 import re
 import threading
 import traceback
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from typing import Any, Awaitable, Callable, Dict
 from zoneinfo import ZoneInfo
 
 import asyncpg
 from aiogram import Bot, Dispatcher, F, types
+from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove
 from dotenv import load_dotenv
 from flask import Flask
 
@@ -61,6 +63,18 @@ STATUS_EMOJI = {
 
 DEFAULT_TIME = "23:59"
 
+# --- ЗАЩИТА ОТ СПАМА (логика из DeadLine Bot) ---
+SPAM_WINDOW_SHORT = timedelta(minutes=5)   # скользящее окно 5 минут
+SPAM_LIMIT_SHORT = 30
+SPAM_WINDOW_LONG = timedelta(hours=1)      # скользящее окно 1 час
+SPAM_LIMIT_LONG = 100
+# Прогрессивные баны: 1-е нарушение 5 мин, 2-е 30 мин, 3-е 2 ч, 4-е — навсегда
+BAN_STEPS = [timedelta(minutes=5), timedelta(minutes=30), timedelta(hours=2)]
+VIOLATION_RESET = timedelta(hours=24)      # счётчик обнуляется после 24 ч без нарушений
+SPAM_EXEMPT_COMMANDS = {'/start', '/help', '/register', '/cancel'}
+# Команды, доступные даже без доступа к функциям (неодобренным / исключённым)
+ACCESS_EXEMPT_COMMANDS = {'/delete_my_data', '/cancel'}
+
 bot = Bot(token=os.getenv('BOT_TOKEN'))
 dp = Dispatcher()
 db_pool = None
@@ -82,6 +96,8 @@ class RequestStates(StatesGroup):
 
 class AdminStates(StatesGroup):
     waiting_for_broadcast = State()
+    waiting_for_exclude_id = State()
+    waiting_for_restore_id = State()
 
 
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
@@ -223,6 +239,18 @@ async def init_db():
                     )
                 ''')
 
+                # Таблица нарушений и банов (защита от спама)
+                await conn.execute('''
+                    CREATE TABLE IF NOT EXISTS user_violations (
+                        chat_id BIGINT PRIMARY KEY,
+                        violation_count INTEGER DEFAULT 0,
+                        banned_until TIMESTAMPTZ,
+                        is_permanent BOOLEAN DEFAULT FALSE,
+                        last_violation TIMESTAMPTZ,
+                        recent_requests TIMESTAMPTZ[] DEFAULT '{}'
+                    )
+                ''')
+
                 # Миграции
                 migrations = [
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT",
@@ -236,6 +264,12 @@ async def init_db():
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS xp INTEGER DEFAULT 0",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS level INTEGER DEFAULT 1",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+                    # Модерация: существующие пользователи остаются активными и одобренными (DEFAULT TRUE
+                    # заполняет старые строки), а новые волонтёры получают FALSE через SET DEFAULT.
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_approved BOOLEAN DEFAULT TRUE",
+                    "ALTER TABLE users ALTER COLUMN is_approved SET DEFAULT FALSE",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS deactivation_reason TEXT",
                     "ALTER TABLE requests ADD COLUMN IF NOT EXISTS user_id BIGINT",
                     "ALTER TABLE requests ADD COLUMN IF NOT EXISTS help_type TEXT",
                     "ALTER TABLE requests ADD COLUMN IF NOT EXISTS description TEXT",
@@ -370,6 +404,305 @@ async def log_action(chat_id: int, user_name: str, action: str, details: str = "
             print(f"Ошибка log_action: {e}")
 
 
+# --- ТЕКСТЫ БЛОКИРОВОК ---
+
+DEACTIVATED_TEXT = "⛔ Ваш аккаунт деактивирован администратором."
+REJECTED_TEXT = "❌ Ваша заявка отклонена администратором. Аккаунт деактивирован."
+PENDING_TEXT = "⏳ Ваша заявка на рассмотрении, администратор проверит её и вы получите уведомление."
+PERMANENT_BAN_TEXT = "🚫 Ваш аккаунт заблокирован навсегда за систематический спам. Обратитесь к администратору."
+
+
+def fmt_duration(delta: timedelta) -> str:
+    minutes = max(1, -(-int(delta.total_seconds()) // 60))  # округление вверх до минут
+    hours, mins = divmod(minutes, 60)
+    if hours and mins:
+        return f"{hours} ч {mins} мин"
+    if hours:
+        return f"{hours} ч"
+    return f"{mins} мин"
+
+
+async def notify_user(chat_id: int, text: str, **kwargs):
+    try:
+        await bot.send_message(chat_id, text, **kwargs)
+    except Exception as e:
+        print(f"Не удалось отправить сообщение {chat_id}: {e!r}")
+
+
+# --- МОДЕРАЦИЯ ВОЛОНТЁРОВ И ИСКЛЮЧЕНИЕ ПОЛЬЗОВАТЕЛЕЙ ---
+
+async def get_moderation_state(chat_id: int):
+    pool = await get_db_pool()
+    if not pool:
+        return None
+    try:
+        async with pool.acquire() as conn:
+            return await conn.fetchrow(
+                "SELECT is_registered, role, is_approved, is_active, deactivation_reason "
+                "FROM users WHERE chat_id = $1",
+                chat_id
+            )
+    except Exception as e:
+        print(f"Ошибка get_moderation_state: {e!r}")
+        return None
+
+
+async def approve_volunteer(chat_id: int):
+    """Одобряет заявку волонтёра. Возвращает имя или None, если заявки нет в ожидании."""
+    pool = await get_db_pool()
+    if not pool:
+        return None
+    try:
+        async with pool.acquire() as conn:
+            return await conn.fetchval(
+                "UPDATE users SET is_approved = TRUE, is_active = TRUE, deactivation_reason = NULL "
+                "WHERE chat_id = $1 AND role = 'volunteer' AND is_registered = TRUE "
+                "AND is_approved = FALSE AND is_active = TRUE RETURNING full_name",
+                chat_id
+            )
+    except Exception as e:
+        print(f"Ошибка approve_volunteer: {e!r}")
+        return None
+
+
+async def reject_volunteer(chat_id: int):
+    """Отклоняет заявку волонтёра и помечает аккаунт неактивным. Возвращает имя или None."""
+    pool = await get_db_pool()
+    if not pool:
+        return None
+    try:
+        async with pool.acquire() as conn:
+            return await conn.fetchval(
+                "UPDATE users SET is_approved = FALSE, is_active = FALSE, deactivation_reason = 'rejected' "
+                "WHERE chat_id = $1 AND role = 'volunteer' AND is_registered = TRUE "
+                "AND is_approved = FALSE AND is_active = TRUE RETURNING full_name",
+                chat_id
+            )
+    except Exception as e:
+        print(f"Ошибка reject_volunteer: {e!r}")
+        return None
+
+
+async def exclude_user(chat_id: int):
+    """Исключает пользователя. Данные сохраняются (is_active = FALSE). Возвращает имя или None."""
+    pool = await get_db_pool()
+    if not pool:
+        return None
+    try:
+        async with pool.acquire() as conn:
+            return await conn.fetchval(
+                "UPDATE users SET is_active = FALSE, deactivation_reason = 'excluded' "
+                "WHERE chat_id = $1 AND is_registered = TRUE AND is_active = TRUE RETURNING full_name",
+                chat_id
+            )
+    except Exception as e:
+        print(f"Ошибка exclude_user: {e!r}")
+        return None
+
+
+async def restore_user(chat_id: int):
+    """Восстанавливает неактивного пользователя. Возвращает запись (full_name, role, is_approved) или None."""
+    pool = await get_db_pool()
+    if not pool:
+        return None
+    try:
+        async with pool.acquire() as conn:
+            return await conn.fetchrow(
+                "UPDATE users SET is_active = TRUE, deactivation_reason = NULL "
+                "WHERE chat_id = $1 AND is_registered = TRUE AND is_active = FALSE "
+                "RETURNING full_name, role, is_approved",
+                chat_id
+            )
+    except Exception as e:
+        print(f"Ошибка restore_user: {e!r}")
+        return None
+
+
+async def get_pending_volunteers():
+    pool = await get_db_pool()
+    if not pool:
+        return None
+    try:
+        async with pool.acquire() as conn:
+            return await conn.fetch(
+                "SELECT chat_id, username, full_name, phone, address, consent_date FROM users "
+                "WHERE role = 'volunteer' AND is_registered = TRUE AND is_approved = FALSE AND is_active = TRUE "
+                "ORDER BY consent_date"
+            )
+    except Exception as e:
+        print(f"Ошибка get_pending_volunteers: {e!r}")
+        return None
+
+
+def admin_request_keyboard(chat_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Одобрить", callback_data=f"mod_approve:{chat_id}"),
+        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"mod_reject:{chat_id}"),
+    ]])
+
+
+# --- ЗАЩИТА ОТ СПАМА ---
+
+async def check_spam(chat_id: int, user_name: str):
+    """None — запрос пропущен. Строка — текст блокировки. При сбое БД запрос пропускается (нет ложных банов)."""
+    pool = await get_db_pool()
+    if not pool:
+        return None
+
+    now = datetime.now(timezone.utc)
+    ban_info = None  # (count, permanent, banned_until) — заполняется только при новом бане
+    try:
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT violation_count, banned_until, is_permanent, last_violation, recent_requests "
+                "FROM user_violations WHERE chat_id = $1",
+                chat_id
+            )
+            if row and row['is_permanent']:
+                return PERMANENT_BAN_TEXT
+            if row and row['banned_until'] and row['banned_until'] > now:
+                return f"⏳ Вы временно заблокированы за спам. Осталось: {fmt_duration(row['banned_until'] - now)}."
+
+            old_requests = row['recent_requests'] if row and row['recent_requests'] else []
+            recent = [t for t in old_requests if t > now - SPAM_WINDOW_LONG]
+            recent.append(now)
+            short_count = sum(1 for t in recent if t > now - SPAM_WINDOW_SHORT)
+
+            if short_count <= SPAM_LIMIT_SHORT and len(recent) <= SPAM_LIMIT_LONG:
+                await conn.execute(
+                    "INSERT INTO user_violations (chat_id, recent_requests) VALUES ($1, $2) "
+                    "ON CONFLICT (chat_id) DO UPDATE SET recent_requests = EXCLUDED.recent_requests",
+                    chat_id, recent
+                )
+                return None
+
+            # Лимит превышен: считаем нарушение и обнуляем recent_requests (чтобы старые запросы не вызвали повторный бан)
+            count = row['violation_count'] if row and row['violation_count'] else 0
+            if row and row['last_violation'] and now - row['last_violation'] > VIOLATION_RESET:
+                count = 0
+            count += 1
+            permanent = count > len(BAN_STEPS)
+            banned_until = None if permanent else now + BAN_STEPS[count - 1]
+            await conn.execute(
+                "INSERT INTO user_violations (chat_id, violation_count, banned_until, is_permanent, last_violation, recent_requests) "
+                "VALUES ($1, $2, $3, $4, $5, '{}') "
+                "ON CONFLICT (chat_id) DO UPDATE SET violation_count = EXCLUDED.violation_count, "
+                "banned_until = EXCLUDED.banned_until, is_permanent = EXCLUDED.is_permanent, "
+                "last_violation = EXCLUDED.last_violation, recent_requests = '{}'",
+                chat_id, count, banned_until, permanent, now
+            )
+            ban_info = (count, permanent)
+    except Exception as e:
+        print(f"Ошибка check_spam: {e!r}")
+        return None
+
+    count, permanent = ban_info
+    duration = "навсегда" if permanent else fmt_duration(BAN_STEPS[count - 1])
+    await log_action(chat_id, user_name, "spam_ban", f"Нарушение #{count}, бан: {duration}")
+
+    # Волонтёр, ожидавший одобрения, получил бан за спам — заявка автоматически отклоняется
+    rejected_name = await reject_volunteer(chat_id)
+    if rejected_name:
+        await log_action(chat_id, user_name, "auto_reject_spam", "Заявка волонтёра отклонена из-за бана за спам")
+        await notify_user(
+            ADMIN_ID,
+            f"⚠️ Заявка волонтёра <b>{esc(rejected_name)}</b> (ID <code>{chat_id}</code>) "
+            f"автоматически отклонена: бан за спам.",
+            parse_mode="HTML"
+        )
+
+    if permanent:
+        return PERMANENT_BAN_TEXT
+    return f"🚫 Слишком много запросов. Вы временно заблокированы на {duration}."
+
+
+async def cleanup_violations():
+    """Удаляет устаревшие отметки запросов (старше часа) и сбрасывает счётчик после 24 ч без нарушений."""
+    pool = await get_db_pool()
+    if not pool:
+        return
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE user_violations SET recent_requests = ARRAY("
+                "SELECT t FROM unnest(recent_requests) AS t WHERE t > NOW() - INTERVAL '1 hour') "
+                "WHERE cardinality(recent_requests) > 0"
+            )
+            await conn.execute(
+                "UPDATE user_violations SET violation_count = 0 "
+                "WHERE NOT is_permanent AND violation_count > 0 AND last_violation < NOW() - INTERVAL '24 hours'"
+            )
+    except Exception as e:
+        print(f"Ошибка cleanup_violations: {e!r}")
+
+
+async def cleanup_loop():
+    """Фоновая задача: раз в час чистит старые данные о запросах."""
+    while True:
+        await cleanup_violations()
+        await asyncio.sleep(3600)
+
+
+# --- MIDDLEWARE: спам-защита и доступ по модерации ---
+
+def get_event_chat_id(event):
+    if isinstance(event, types.Message):
+        return event.chat.id
+    if isinstance(event, types.CallbackQuery):
+        return event.from_user.id
+    return None
+
+
+async def notify_blocked(event, text: str):
+    if isinstance(event, types.CallbackQuery):
+        await event.answer(text[:200], show_alert=True)
+    else:
+        await event.answer(text)
+
+
+class ModerationMiddleware(BaseMiddleware):
+    async def __call__(
+        self,
+        handler: Callable[[Any, Dict[str, Any]], Awaitable[Any]],
+        event: Any,
+        data: Dict[str, Any]
+    ) -> Any:
+        chat_id = get_event_chat_id(event)
+        # Администратор не проверяется
+        if chat_id is None or is_admin(chat_id):
+            return await handler(event, data)
+
+        text = event.text if isinstance(event, types.Message) and event.text else ""
+        command = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+        user_name = event.from_user.first_name or "anon"
+
+        # 1. Спам-защита — для всех ролей
+        if command not in SPAM_EXEMPT_COMMANDS and text != BTN_HELP:
+            spam_text = await check_spam(chat_id, user_name)
+            if spam_text:
+                await notify_blocked(event, spam_text)
+                return None
+
+        # 2. Доступ: неодобренные волонтёры и исключённые пользователи
+        if command not in ACCESS_EXEMPT_COMMANDS:
+            state = await get_moderation_state(chat_id)
+            if state and state['is_registered']:
+                block_text = None
+                if not state['is_active']:
+                    block_text = REJECTED_TEXT if state['deactivation_reason'] == 'rejected' else DEACTIVATED_TEXT
+                elif state['role'] == 'volunteer' and not state['is_approved']:
+                    block_text = PENDING_TEXT
+                if block_text:
+                    await notify_blocked(event, block_text)
+                    return None
+
+        return await handler(event, data)
+
+
+dp.message.outer_middleware(ModerationMiddleware())
+dp.callback_query.outer_middleware(ModerationMiddleware())
+
+
 # --- КЛАВИАТУРЫ ---
 
 BTN_CREATE_REQUEST = "🆕 Создать заявку"
@@ -384,6 +717,10 @@ BTN_STATS = "📊 Статистика"
 BTN_USERS = "👥 Пользователи"
 BTN_LOGS = "📋 Логи"
 BTN_BROADCAST = "📢 Рассылка"
+BTN_PENDING = "⏳ Заявки волонтёров"
+BTN_VIOLATIONS = "⚠️ Нарушения"
+BTN_EXCLUDE = "🚫 Исключить"
+BTN_RESTORE = "♻️ Восстановить"
 BTN_BACK = "◀️ Главное меню"
 
 
@@ -418,6 +755,8 @@ def get_admin_keyboard():
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_STATS), KeyboardButton(text=BTN_USERS)],
+            [KeyboardButton(text=BTN_PENDING), KeyboardButton(text=BTN_VIOLATIONS)],
+            [KeyboardButton(text=BTN_EXCLUDE), KeyboardButton(text=BTN_RESTORE)],
             [KeyboardButton(text=BTN_LOGS), KeyboardButton(text=BTN_BROADCAST)],
             [KeyboardButton(text=BTN_BACK)],
         ],
@@ -607,13 +946,17 @@ async def process_consent_yes(callback: types.CallbackQuery, state: FSMContext):
         await state.clear()
         return
 
+    # Волонтёры требуют одобрения администратора; подопечные активируются сразу
+    is_approved = role != 'volunteer'
+
     try:
         async with pool.acquire() as conn:
             await conn.execute(
                 "UPDATE users SET full_name = $1, phone = $2, address = $3, role = $4, "
-                "is_registered = TRUE, consent_given = TRUE, consent_date = NOW() "
-                "WHERE chat_id = $5",
-                name, phone, address, role, callback.message.chat.id
+                "is_registered = TRUE, consent_given = TRUE, consent_date = NOW(), "
+                "is_approved = $5, is_active = TRUE, deactivation_reason = NULL "
+                "WHERE chat_id = $6",
+                name, phone, address, role, is_approved, callback.message.chat.id
             )
     except Exception as e:
         print(f"Ошибка регистрации: {e!r}")
@@ -622,10 +965,37 @@ async def process_consent_yes(callback: types.CallbackQuery, state: FSMContext):
         return
 
     await state.clear()
-    await log_action(callback.message.chat.id, name, "register", f"Роль: {role}, Согласие ПДн: дано")
+    await log_action(
+        callback.message.chat.id, name, "register",
+        f"Роль: {role}, Согласие ПДн: дано, " + ("ожидает одобрения" if not is_approved else "активен")
+    )
 
     role_text = "волонтёром 🤝" if role == 'volunteer' else "подопечным 👴"
-    kb = get_volunteer_keyboard() if role == 'volunteer' else get_elderly_keyboard()
+
+    if not is_approved:
+        await callback.message.answer(
+            f"✅ <b>Данные сохранены, {esc(name)}!</b>\n\n"
+            f"👤 Имя: {esc(name)}\n"
+            f"📱 Телефон: {esc(phone)}\n"
+            f"🏠 Адрес: {esc(address)}\n"
+            f"🎭 Роль: {role_text}\n"
+            f"📋 Согласие на обработку ПДн: дано ✅\n\n"
+            f"⏳ Ваша заявка на рассмотрении, администратор проверит её и вы получите уведомление.",
+            reply_markup=ReplyKeyboardRemove(),
+            parse_mode="HTML"
+        )
+        await notify_user(
+            ADMIN_ID,
+            f"🆕 <b>Новая заявка волонтёра</b>\n\n"
+            f"👤 Имя: {esc(name)}\n"
+            f"📱 Телефон: {esc(phone)}\n"
+            f"🏠 Адрес: {esc(address)}\n"
+            f"🆔 Telegram ID: <code>{callback.message.chat.id}</code>\n"
+            f"🔗 Username: @{esc(callback.from_user.username or '—')}",
+            reply_markup=admin_request_keyboard(callback.message.chat.id),
+            parse_mode="HTML"
+        )
+        return
 
     await callback.message.answer(
         f"✅ <b>Регистрация завершена, {esc(name)}!</b>\n\n"
@@ -636,7 +1006,7 @@ async def process_consent_yes(callback: types.CallbackQuery, state: FSMContext):
         f"📋 Согласие на обработку ПДн: дано ✅\n\n"
         f"Теперь вам доступны все функции!\n"
         f"Используйте /help для просмотра списка.",
-        reply_markup=kb,
+        reply_markup=get_elderly_keyboard(),
         parse_mode="HTML"
     )
 
@@ -652,6 +1022,63 @@ async def process_consent_no(callback: types.CallbackQuery, state: FSMContext):
         "Если вы передумаете, используйте /register.",
         parse_mode="HTML"
     )
+
+
+# --- МОДЕРАЦИЯ ВОЛОНТЁРОВ (решение администратора) ---
+
+async def decide_volunteer(chat_id: int, approve: bool, admin_chat_id: int):
+    """Одобряет или отклоняет волонтёра, уведомляет его и пишет лог. Возвращает имя или None."""
+    name = await approve_volunteer(chat_id) if approve else await reject_volunteer(chat_id)
+    if not name:
+        return None
+    if approve:
+        await notify_user(
+            chat_id,
+            "🎉 <b>Ваша заявка одобрена!</b>\n\nТеперь вам доступны все функции волонтёра. Используйте /help.",
+            reply_markup=get_volunteer_keyboard(),
+            parse_mode="HTML"
+        )
+    else:
+        await notify_user(chat_id, f"❌ {REJECTED_TEXT}")
+    await log_action(
+        admin_chat_id, "admin",
+        "approve_volunteer" if approve else "reject_volunteer",
+        f"ID {chat_id}: {name}"
+    )
+    return name
+
+
+@dp.callback_query(F.data.startswith("mod_"))
+async def process_moderation_callback(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён!", show_alert=True)
+        return
+
+    action, _, raw_id = callback.data.partition(":")
+    try:
+        chat_id = int(raw_id)
+    except ValueError:
+        await callback.answer("Некорректный ID", show_alert=True)
+        return
+    if action not in ("mod_approve", "mod_reject"):
+        await callback.answer()
+        return
+
+    approve = action == "mod_approve"
+    name = await decide_volunteer(chat_id, approve, callback.from_user.id)
+    if not name:
+        await callback.answer("Заявка уже обработана или не найдена", show_alert=True)
+        return
+
+    status = "✅ Одобрено администратором" if approve else "❌ Отклонено администратором"
+    await callback.answer(status)
+    try:
+        await callback.message.edit_text(
+            f"{callback.message.html_text}\n\n<b>{status}</b>",
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        print(f"Не удалось обновить сообщение модерации: {e!r}")
 
 
 # --- УДАЛЕНИЕ ДАННЫХ (отзыв согласия) ---
@@ -679,6 +1106,7 @@ async def cmd_delete_my_data(message: types.Message):
             # Удаляем все данные пользователя
             await conn.execute("DELETE FROM requests WHERE user_id = $1 OR volunteer_id = $1", message.chat.id)
             await conn.execute("DELETE FROM activity_logs WHERE chat_id = $1", message.chat.id)
+            await conn.execute("DELETE FROM user_violations WHERE chat_id = $1", message.chat.id)
             await conn.execute("DELETE FROM users WHERE chat_id = $1", message.chat.id)
 
         await message.answer(
@@ -845,7 +1273,7 @@ async def cmd_available(message: types.Message):
                 SELECT r.id, r.help_type, r.description, r.created_at, u.full_name, u.address, u.phone
                 FROM requests r
                 JOIN users u ON r.user_id = u.chat_id
-                WHERE r.status = 'new'
+                WHERE r.status = 'new' AND u.is_active = TRUE
                 ORDER BY r.created_at DESC
                 LIMIT 10
             """)
@@ -865,7 +1293,7 @@ async def cmd_available(message: types.Message):
                 f"   📅 {row['created_at'].strftime('%d.%m.%Y %H:%M')}\n\n"
             )
 
-        text += "💡 Чтобы откликнуться, используйте /accept <ID заявки>"
+        text += "💡 Чтобы откликнуться, используйте /accept &lt;ID заявки&gt;"
         await send_long(message, text, parse_mode="HTML")
     except Exception as e:
         await report_error(message, "доступных заявок", e)
@@ -884,7 +1312,7 @@ async def cmd_accept(message: types.Message):
 
     args = message.text.split()
     if len(args) < 2:
-        await message.answer("❌ Формат: /accept <ID заявки>\nПример: <code>/accept 5</code>", parse_mode="HTML")
+        await message.answer("❌ Формат: /accept &lt;ID заявки&gt;\nПример: <code>/accept 5</code>", parse_mode="HTML")
         return
 
     try:
@@ -936,7 +1364,7 @@ async def cmd_done_request(message: types.Message):
 
     args = message.text.split()
     if len(args) < 2:
-        await message.answer("❌ Формат: /done <ID заявки>\nПример: <code>/done 5</code>", parse_mode="HTML")
+        await message.answer("❌ Формат: /done &lt;ID заявки&gt;\nПример: <code>/done 5</code>", parse_mode="HTML")
         return
 
     try:
@@ -1068,7 +1496,8 @@ async def cmd_rating(message: types.Message):
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT full_name, username, xp, level FROM users "
-                "WHERE is_registered = TRUE AND role = 'volunteer' ORDER BY xp DESC LIMIT 10"
+                "WHERE is_registered = TRUE AND is_active = TRUE AND is_approved = TRUE AND role = 'volunteer' "
+                "ORDER BY xp DESC LIMIT 10"
             )
 
         if not rows:
@@ -1155,11 +1584,11 @@ async def cmd_help(message: types.Message):
         "📚 <b>Для подопечных:</b>\n"
         "• /create — создать заявку на помощь\n"
         "• /myrequests — мои заявки\n"
-        "• /done <ID> — отметить выполненной\n\n"
+        "• /done &lt;ID&gt; — отметить выполненной\n\n"
         "🤝 <b>Для волонтёров:</b>\n"
         "• /available — доступные заявки\n"
-        "• /accept <ID> — откликнуться на заявку\n"
-        "• /done <ID> — отметить выполненной\n\n"
+        "• /accept &lt;ID&gt; — откликнуться на заявку\n"
+        "• /done &lt;ID&gt; — отметить выполненной\n\n"
         "🏆 <b>Рейтинг и профиль:</b>\n"
         "• /profile — мой профиль\n"
         "• /rating — топ волонтёров\n"
@@ -1170,6 +1599,18 @@ async def cmd_help(message: types.Message):
         f"📈 <b>Уровни:</b>\n{levels_scale_text()}\n\n"
         "💡 <b>Совет:</b> помогайте чаще, чтобы повышать уровень!"
     )
+    if is_admin(message.chat.id):
+        text += (
+            "\n\n🛠 <b>Для администратора:</b>\n"
+            "• /admin — панель управления\n"
+            "• /pending — заявки волонтёров на одобрение\n"
+            "• /approve &lt;ID&gt; / /reject &lt;ID&gt; — одобрить / отклонить волонтёра\n"
+            "• /exclude &lt;ID&gt; — исключить пользователя\n"
+            "• /restore &lt;ID&gt; — восстановить исключённого\n"
+            "• /violations — нарушения и баны\n"
+            "• /unban &lt;ID&gt; — снять нарушения и бан\n"
+            "• /users, /logs, /dbcheck, /broadcast &lt;текст&gt;"
+        )
     await message.answer(text, parse_mode="HTML")
 
 
@@ -1188,12 +1629,19 @@ async def admin_stats(message: types.Message):
             total_requests = await conn.fetchval("SELECT COUNT(*) FROM requests")
             new_requests = await conn.fetchval("SELECT COUNT(*) FROM requests WHERE status = 'new'")
             done_requests = await conn.fetchval("SELECT COUNT(*) FROM requests WHERE status = 'done'")
+            pending = await conn.fetchval(
+                "SELECT COUNT(*) FROM users WHERE role = 'volunteer' AND is_registered = TRUE "
+                "AND is_approved = FALSE AND is_active = TRUE"
+            )
+            inactive = await conn.fetchval("SELECT COUNT(*) FROM users WHERE is_registered = TRUE AND is_active = FALSE")
 
         text = (
             f"📊 <b>Статистика «Донор Света»:</b>\n\n"
             f"👥 Всего пользователей: <b>{total_users}</b>\n"
             f"🤝 Волонтёров: <b>{volunteers}</b>\n"
-            f"👴 Подопечных: <b>{elderly}</b>\n\n"
+            f"👴 Подопечных: <b>{elderly}</b>\n"
+            f"⏳ Волонтёров на одобрении: <b>{pending}</b>\n"
+            f"🚫 Неактивных (исключено/отклонено): <b>{inactive}</b>\n\n"
             f"📋 Всего заявок: <b>{total_requests}</b>\n"
             f"🆕 Новых: <b>{new_requests}</b>\n"
             f"✅ Выполнено: <b>{done_requests}</b>"
@@ -1211,7 +1659,7 @@ async def admin_users(message: types.Message):
     try:
         async with pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT chat_id, username, full_name, role, xp, level FROM users "
+                "SELECT chat_id, username, full_name, role, xp, level, is_active, is_approved FROM users "
                 "WHERE is_registered = TRUE ORDER BY xp DESC"
             )
         if not rows:
@@ -1221,7 +1669,12 @@ async def admin_users(message: types.Message):
         for row in rows:
             role_emoji = "🤝" if row['role'] == 'volunteer' else "👴"
             display_name = esc(row['full_name'])
-            text += f"{role_emoji} ID: <code>{row['chat_id']}</code> — {display_name}\n"
+            status = ""
+            if not row['is_active']:
+                status = " 🚫 неактивен"
+            elif row['role'] == 'volunteer' and not row['is_approved']:
+                status = " ⏳ на одобрении"
+            text += f"{role_emoji} ID: <code>{row['chat_id']}</code> — {display_name}{status}\n"
             text += f"   ⭐ {row['xp']} XP (ур. {row['level']})\n\n"
         await send_long(message, text, parse_mode="HTML")
     except Exception as e:
@@ -1264,7 +1717,7 @@ async def do_broadcast(message: types.Message, text_to_send: str):
         return
     try:
         async with pool.acquire() as conn:
-            rows = await conn.fetch("SELECT chat_id FROM users WHERE is_registered = TRUE")
+            rows = await conn.fetch("SELECT chat_id FROM users WHERE is_registered = TRUE AND is_active = TRUE")
         sent, failed = 0, 0
         for row in rows:
             try:
@@ -1298,6 +1751,7 @@ async def cmd_users(message: types.Message):
     if not is_admin(message.chat.id):
         await message.answer("⛔ Доступ запрещён!")
         return
+    await log_action(message.chat.id, "admin", "view_users")
     await admin_users(message)
 
 
@@ -1306,6 +1760,7 @@ async def cmd_logs(message: types.Message):
     if not is_admin(message.chat.id):
         await message.answer("⛔ Доступ запрещён!")
         return
+    await log_action(message.chat.id, "admin", "view_logs")
     await admin_logs(message)
 
 
@@ -1346,6 +1801,284 @@ async def cmd_dbcheck(message: types.Message):
         await report_error(message, "dbcheck", e)
 
 
+# --- МОДЕРАЦИЯ И НАРУШЕНИЯ (админ) ---
+
+def parse_id(text) -> int | None:
+    try:
+        return int(str(text).strip())
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_id_arg(message: types.Message) -> int | None:
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        return None
+    return parse_id(parts[1])
+
+
+async def admin_pending(message: types.Message):
+    rows = await get_pending_volunteers()
+    if rows is None:
+        await message.answer("⚠️ База данных недоступна")
+        return
+    if not rows:
+        await message.answer("✅ Заявок волонтёров на одобрение нет.")
+        return
+    text = f"⏳ <b>Заявки волонтёров на одобрении ({len(rows)}):</b>\n\n"
+    for r in rows:
+        date_str = r['consent_date'].strftime('%d.%m.%Y %H:%M') if r['consent_date'] else "—"
+        text += (
+            f"👤 {esc(r['full_name'])} — ID: <code>{r['chat_id']}</code>\n"
+            f"   📱 {esc(r['phone'])}\n"
+            f"   🏠 {esc(r['address'])}\n"
+            f"   🔗 @{esc(r['username'] or '—')} • 📅 {date_str}\n\n"
+        )
+    text += "💡 Одобрить: /approve &lt;ID&gt;\nОтклонить: /reject &lt;ID&gt;"
+    await send_long(message, text, parse_mode="HTML")
+    await log_action(message.chat.id, "admin", "view_pending", f"Заявок: {len(rows)}")
+
+
+async def admin_exclude_user(message: types.Message, chat_id: int):
+    if chat_id == ADMIN_ID:
+        await message.answer("⚠️ Нельзя исключить администратора.")
+        return
+    name = await exclude_user(chat_id)
+    if not name:
+        await message.answer("❌ Пользователь не найден или уже неактивен.")
+        return
+    await notify_user(chat_id, f"🚫 {DEACTIVATED_TEXT}")
+    await message.answer(
+        f"🚫 Пользователь <b>{esc(name)}</b> (ID <code>{chat_id}</code>) исключён. "
+        f"Данные сохранены для истории.",
+        parse_mode="HTML"
+    )
+    await log_action(message.chat.id, "admin", "exclude_user", f"ID {chat_id}: {name}")
+
+
+async def admin_restore_user(message: types.Message, chat_id: int):
+    row = await restore_user(chat_id)
+    if not row:
+        await message.answer("❌ Неактивный пользователь с таким ID не найден.")
+        return
+    name = row['full_name']
+    if row['role'] == 'volunteer' and not row['is_approved']:
+        await notify_user(chat_id, "♻️ Ваш аккаунт восстановлен.\n\n" + PENDING_TEXT)
+        note = "Заявка волонтёра снова ожидает одобрения (/approve)."
+    else:
+        await notify_user(
+            chat_id,
+            "♻️ Ваш аккаунт восстановлен администратором. Можете пользоваться ботом.",
+            reply_markup=get_main_keyboard(row['role'])
+        )
+        note = "Доступ восстановлен."
+    await message.answer(
+        f"♻️ Пользователь <b>{esc(name)}</b> (ID <code>{chat_id}</code>) восстановлен. {note}",
+        parse_mode="HTML"
+    )
+    await log_action(message.chat.id, "admin", "restore_user", f"ID {chat_id}: {name}")
+
+
+async def admin_violations(message: types.Message):
+    pool = await get_db_pool()
+    if not pool:
+        await message.answer("⚠️ База данных недоступна")
+        return
+    try:
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT v.chat_id, v.violation_count, v.banned_until, v.is_permanent, v.last_violation, u.full_name "
+                "FROM user_violations v LEFT JOIN users u ON u.chat_id = v.chat_id "
+                "WHERE v.is_permanent OR v.violation_count > 0 "
+                "OR (v.banned_until IS NOT NULL AND v.banned_until > NOW()) "
+                "ORDER BY v.last_violation DESC NULLS LAST LIMIT 30"
+            )
+    except Exception as e:
+        await report_error(message, "списка нарушений", e)
+        return
+
+    if not rows:
+        await message.answer("✅ Нарушений и банов нет.")
+        return
+
+    now = datetime.now(timezone.utc)
+    text = f"⚠️ <b>Нарушения и баны ({len(rows)}):</b>\n\n"
+    for r in rows:
+        if r['is_permanent']:
+            status = "🚫 перманентный бан"
+        elif r['banned_until'] and r['banned_until'] > now:
+            status = f"⏳ бан ещё {fmt_duration(r['banned_until'] - now)}"
+        else:
+            status = "⚠️ без активного бана"
+        last = r['last_violation'].astimezone(TZ).strftime('%d.%m %H:%M') if r['last_violation'] else "—"
+        text += (
+            f"👤 {esc(r['full_name'] or 'неизвестно')} — ID <code>{r['chat_id']}</code>\n"
+            f"   {status} • нарушений: {r['violation_count']} • последнее: {last}\n\n"
+        )
+    text += "💡 Снять нарушения и бан: /unban &lt;ID&gt;"
+    await send_long(message, text, parse_mode="HTML")
+    await log_action(message.chat.id, "admin", "view_violations", f"Записей: {len(rows)}")
+
+
+async def admin_unban(message: types.Message, chat_id: int):
+    pool = await get_db_pool()
+    if not pool:
+        await message.answer("⚠️ База данных недоступна")
+        return
+    try:
+        async with pool.acquire() as conn:
+            found = await conn.fetchval(
+                "UPDATE user_violations SET violation_count = 0, banned_until = NULL, "
+                "is_permanent = FALSE, recent_requests = '{}' WHERE chat_id = $1 RETURNING chat_id",
+                chat_id
+            )
+    except Exception as e:
+        await report_error(message, "разбана", e)
+        return
+    if not found:
+        await message.answer("❌ Для этого ID нет записей о нарушениях.")
+        return
+    await notify_user(chat_id, "✅ Ваш доступ к боту восстановлен администратором. Пожалуйста, соблюдайте правила.")
+    await message.answer(f"✅ Нарушения сброшены, бан снят (ID <code>{chat_id}</code>).", parse_mode="HTML")
+    await log_action(message.chat.id, "admin", "unban", f"ID {chat_id}")
+
+
+@dp.message(Command('pending'))
+@dp.message(F.text == BTN_PENDING)
+async def cmd_pending(message: types.Message):
+    if not is_admin(message.chat.id):
+        await message.answer("⛔ Доступ запрещён!")
+        return
+    await admin_pending(message)
+
+
+@dp.message(Command('approve'))
+async def cmd_approve(message: types.Message):
+    if not is_admin(message.chat.id):
+        await message.answer("⛔ Доступ запрещён!")
+        return
+    chat_id = parse_id_arg(message)
+    if chat_id is None:
+        await message.answer("❌ Формат: /approve &lt;ID&gt;", parse_mode="HTML")
+        return
+    name = await decide_volunteer(chat_id, True, message.chat.id)
+    if not name:
+        await message.answer("❌ Заявка не найдена или уже обработана.")
+        return
+    await message.answer(f"✅ Волонтёр <b>{esc(name)}</b> (ID <code>{chat_id}</code>) одобрен.", parse_mode="HTML")
+
+
+@dp.message(Command('reject'))
+async def cmd_reject(message: types.Message):
+    if not is_admin(message.chat.id):
+        await message.answer("⛔ Доступ запрещён!")
+        return
+    chat_id = parse_id_arg(message)
+    if chat_id is None:
+        await message.answer("❌ Формат: /reject &lt;ID&gt;", parse_mode="HTML")
+        return
+    name = await decide_volunteer(chat_id, False, message.chat.id)
+    if not name:
+        await message.answer("❌ Заявка не найдена или уже обработана.")
+        return
+    await message.answer(f"❌ Заявка волонтёра <b>{esc(name)}</b> (ID <code>{chat_id}</code>) отклонена.", parse_mode="HTML")
+
+
+@dp.message(Command('exclude'))
+async def cmd_exclude(message: types.Message):
+    if not is_admin(message.chat.id):
+        await message.answer("⛔ Доступ запрещён!")
+        return
+    chat_id = parse_id_arg(message)
+    if chat_id is None:
+        await message.answer("❌ Формат: /exclude &lt;ID&gt;", parse_mode="HTML")
+        return
+    await admin_exclude_user(message, chat_id)
+
+
+@dp.message(Command('restore'))
+async def cmd_restore(message: types.Message):
+    if not is_admin(message.chat.id):
+        await message.answer("⛔ Доступ запрещён!")
+        return
+    chat_id = parse_id_arg(message)
+    if chat_id is None:
+        await message.answer("❌ Формат: /restore &lt;ID&gt;", parse_mode="HTML")
+        return
+    await admin_restore_user(message, chat_id)
+
+
+@dp.message(Command('violations'))
+@dp.message(F.text == BTN_VIOLATIONS)
+async def cmd_violations(message: types.Message):
+    if not is_admin(message.chat.id):
+        await message.answer("⛔ Доступ запрещён!")
+        return
+    await admin_violations(message)
+
+
+@dp.message(Command('unban'))
+async def cmd_unban(message: types.Message):
+    if not is_admin(message.chat.id):
+        await message.answer("⛔ Доступ запрещён!")
+        return
+    chat_id = parse_id_arg(message)
+    if chat_id is None:
+        await message.answer("❌ Формат: /unban &lt;ID&gt;", parse_mode="HTML")
+        return
+    await admin_unban(message, chat_id)
+
+
+@dp.message(F.text == BTN_EXCLUDE)
+async def btn_exclude(message: types.Message, state: FSMContext):
+    if not is_admin(message.chat.id):
+        await message.answer("⛔ Доступ запрещён!")
+        return
+    await state.set_state(AdminStates.waiting_for_exclude_id)
+    await message.answer(
+        "🚫 <b>Исключение пользователя</b>\n\nОтправьте Telegram ID пользователя.\nОтмена: /cancel",
+        parse_mode="HTML"
+    )
+
+
+@dp.message(F.text == BTN_RESTORE)
+async def btn_restore(message: types.Message, state: FSMContext):
+    if not is_admin(message.chat.id):
+        await message.answer("⛔ Доступ запрещён!")
+        return
+    await state.set_state(AdminStates.waiting_for_restore_id)
+    await message.answer(
+        "♻️ <b>Восстановление пользователя</b>\n\nОтправьте Telegram ID исключённого пользователя.\nОтмена: /cancel",
+        parse_mode="HTML"
+    )
+
+
+@dp.message(AdminStates.waiting_for_exclude_id, F.text)
+async def process_exclude_id(message: types.Message, state: FSMContext):
+    if not is_admin(message.chat.id):
+        await state.clear()
+        return
+    chat_id = parse_id(message.text)
+    if chat_id is None:
+        await message.answer("❌ Введите числовой Telegram ID или отправьте /cancel.")
+        return
+    await state.clear()
+    await admin_exclude_user(message, chat_id)
+
+
+@dp.message(AdminStates.waiting_for_restore_id, F.text)
+async def process_restore_id(message: types.Message, state: FSMContext):
+    if not is_admin(message.chat.id):
+        await state.clear()
+        return
+    chat_id = parse_id(message.text)
+    if chat_id is None:
+        await message.answer("❌ Введите числовой Telegram ID или отправьте /cancel.")
+        return
+    await state.clear()
+    await admin_restore_user(message, chat_id)
+
+
 # --- ОБРАБОТЧИКИ КНОПОК ---
 
 @dp.message(F.text == BTN_STATS)
@@ -1353,6 +2086,7 @@ async def btn_admin_stats(message: types.Message):
     if not is_admin(message.chat.id):
         await message.answer("⛔ Доступ запрещён!")
         return
+    await log_action(message.chat.id, "admin", "view_stats")
     await admin_stats(message)
 
 
@@ -1361,6 +2095,7 @@ async def btn_admin_users(message: types.Message):
     if not is_admin(message.chat.id):
         await message.answer("⛔ Доступ запрещён!")
         return
+    await log_action(message.chat.id, "admin", "view_users")
     await admin_users(message)
 
 
@@ -1369,6 +2104,7 @@ async def btn_admin_logs(message: types.Message):
     if not is_admin(message.chat.id):
         await message.answer("⛔ Доступ запрещён!")
         return
+    await log_action(message.chat.id, "admin", "view_logs")
     await admin_logs(message)
 
 
@@ -1502,9 +2238,11 @@ async def main():
     except Exception as e:
         print(f"⚠️ Ошибка init_db: {e}")
     print("🚀 Запускаю Telegram-бота «Донор Света»...")
+    cleanup_task = asyncio.create_task(cleanup_loop())
     try:
         await dp.start_polling(bot)
     finally:
+        cleanup_task.cancel()
         await bot.session.close()
         if db_pool:
             await db_pool.close()
