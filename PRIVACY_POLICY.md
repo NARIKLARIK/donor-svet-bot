@@ -12,7 +12,7 @@
 ## 2. Оператор персональных данных
 
 **ФИО:** Венгер Артём  
-**Telegram:** @NARIKLARIK  
+**Telegram:** @Wengerll 
 **Email:** artemvenger5386@gmail.com
 
 ## 3. Цели обработки персональных данных
@@ -81,5 +81,5 @@
 
 По всем вопросам, связанным с обработкой персональных данных, обращайтесь:
 
-- Telegram: @NARIKLARIK
+- Telegram: @Wengerll
 - Email: artemvenger5386@gmail.com
