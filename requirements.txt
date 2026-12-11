@@ -1,4 +1,4 @@
-aiogram==3.4.1
+aiogram==3.15.0
 python-dotenv==1.0.0
-asyncpg==0.29.0
-flask==3.0.0
+asyncpg==0.30.0
+flask==3.1.0
