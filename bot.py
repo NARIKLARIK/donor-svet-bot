@@ -22,9 +22,9 @@ ADMIN_ID = int(os.getenv('ADMIN_ID', '1752124938'))
 TZ = ZoneInfo(os.getenv('TIMEZONE', 'Europe/Moscow'))
 
 # --- XP за помощь ---
-XP_CREATE_REQUEST = 5       # Пенсионер создаёт заявку
-XP_ACCEPT_REQUEST = 10      # Волонтёр откликается
-XP_COMPLETE_REQUEST = 25    # Волонтёр выполняет заявку
+XP_CREATE_REQUEST = 5
+XP_ACCEPT_REQUEST = 10
+XP_COMPLETE_REQUEST = 25
 
 # Шкала уровней волонтёра
 LEVEL_THRESHOLDS = [0, 50, 150, 300, 600, 1000]
@@ -82,7 +82,6 @@ class RequestStates(StatesGroup):
 
 class AdminStates(StatesGroup):
     waiting_for_broadcast = State()
-    waiting_for_reset_id = State()
 
 
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
@@ -122,7 +121,7 @@ def level_progress(xp: int):
 
 def levels_scale_text() -> str:
     return "\n".join(
-        f"• {i + 1} ур. — {get_title(i + 1)} — от {t} XP" 
+        f"• {i + 1} ур. — {get_title(i + 1)} — от {t} XP"
         for i, t in enumerate(LEVEL_THRESHOLDS)
     )
 
@@ -148,7 +147,7 @@ async def report_error(message: types.Message, where: str, e: Exception):
     traceback.print_exc()
     if is_admin(message.chat.id):
         await message.answer(
-            f"🛠 <b>Ошибка {where}:</b>\n<code>{esc(repr(e))[:500]}</code>", 
+            f"🛠 <b>Ошибка {where}:</b>\n<code>{esc(repr(e))[:500]}</code>",
             parse_mode="HTML"
         )
 
@@ -180,7 +179,7 @@ async def init_db():
     for attempt in range(3):
         try:
             async with pool.acquire() as conn:
-                # Таблица пользователей
+                # Таблица пользователей (с полями согласия)
                 await conn.execute('''
                     CREATE TABLE IF NOT EXISTS users (
                         chat_id BIGINT PRIMARY KEY,
@@ -190,12 +189,14 @@ async def init_db():
                         address TEXT,
                         role TEXT,
                         is_registered BOOLEAN DEFAULT FALSE,
+                        consent_given BOOLEAN DEFAULT FALSE,
+                        consent_date TIMESTAMP,
                         xp INTEGER DEFAULT 0,
                         level INTEGER DEFAULT 1,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 ''')
-                
+
                 # Таблица заявок
                 await conn.execute('''
                     CREATE TABLE IF NOT EXISTS requests (
@@ -209,7 +210,7 @@ async def init_db():
                         completed_at TIMESTAMP
                     )
                 ''')
-                
+
                 # Таблица логов
                 await conn.execute('''
                     CREATE TABLE IF NOT EXISTS activity_logs (
@@ -230,6 +231,8 @@ async def init_db():
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS address TEXT",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_registered BOOLEAN DEFAULT FALSE",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_given BOOLEAN DEFAULT FALSE",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_date TIMESTAMP",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS xp INTEGER DEFAULT 0",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS level INTEGER DEFAULT 1",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
@@ -248,6 +251,7 @@ async def init_db():
                     "UPDATE users SET xp = 0 WHERE xp IS NULL",
                     "UPDATE users SET level = 1 WHERE level IS NULL",
                     "UPDATE users SET is_registered = FALSE WHERE is_registered IS NULL",
+                    "UPDATE users SET consent_given = FALSE WHERE consent_given IS NULL",
                     f"UPDATE users SET level = {level_sql_case()}",
                 ]
                 for sql in migrations:
@@ -255,7 +259,7 @@ async def init_db():
                         await conn.execute(sql)
                     except Exception as e:
                         print(f"⚠️ Миграция не выполнена ({sql}): {e!r}")
-                
+
                 print("✅ Все таблицы готовы")
                 return
         except Exception as e:
@@ -482,8 +486,7 @@ async def process_name(message: types.Message, state: FSMContext):
         await message.answer("❌ Имя должно быть от 2 до 50 символов. Попробуйте ещё раз.")
         return
     await state.update_data(name=name)
-    
-    # Выбор роли через inline-кнопки
+
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🤝 Я волонтёр (помогаю)", callback_data="role_volunteer")],
         [InlineKeyboardButton(text="👴 Я подопечный (нужна помощь)", callback_data="role_elderly")]
@@ -528,7 +531,6 @@ async def process_phone(message: types.Message, state: FSMContext):
     if phone.startswith("/"):
         await message.answer("Введите номер телефона текстом или отправьте /cancel для отмены.")
         return
-    # Простая проверка телефона
     if len(phone) < 10 or not any(c.isdigit() for c in phone):
         await message.answer("❌ Некорректный номер телефона. Попробуйте ещё раз.")
         return
@@ -549,42 +551,89 @@ async def process_address(message: types.Message, state: FSMContext):
     role = data.get('role')
     phone = data.get('phone')
     address = message.text.strip()
-    
+
     if address.startswith("/"):
         await message.answer("Введите адрес текстом или отправьте /cancel для отмены.")
         return
     if len(address) < 5:
         await message.answer("❌ Адрес слишком короткий. Попробуйте ещё раз.")
         return
-    
+
+    # Сохраняем адрес в state, но НЕ в БД — сначала нужно согласие
+    await state.update_data(address=address)
+
+    # Показываем экран согласия на обработку ПДн (152-ФЗ)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Даю согласие на обработку персональных данных", callback_data="consent_yes")],
+        [InlineKeyboardButton(text="❌ Отмена регистрации", callback_data="consent_no")]
+    ])
+
+    await message.answer(
+        "📋 <b>Согласие на обработку персональных данных</b>\n\n"
+        "В соответствии с Федеральным законом №152-ФЗ «О персональных данных» "
+        "вы даёте согласие на обработку следующих персональных данных:\n\n"
+        "• Имя\n"
+        "• Номер телефона\n"
+        "• Адрес проживания\n"
+        "• Telegram ID\n\n"
+        "<b>Цель обработки:</b> координация волонтёрской помощи, "
+        "связь между волонтёрами и подопечными.\n\n"
+        "<b>Срок обработки:</b> до отзыва согласия.\n\n"
+        "Вы имеете право:\n"
+        "• Отозвать согласие в любой момент командой /delete_my_data\n"
+        "• Запросить информацию об обработке ваших данных\n\n"
+        "Полный текст Политики обработки персональных данных:\n"
+        "https://github.com/NARIKLARIK/donor-svet-bot/blob/main/PRIVACY_POLICY.md\n\n"
+        "Нажимая «Даю согласие», вы подтверждаете, что ознакомлены с Политикой "
+        "и добровольно даёте согласие на обработку персональных данных.",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.callback_query(F.data == "consent_yes")
+async def process_consent_yes(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+
+    data = await state.get_data()
+    name = data.get('name')
+    role = data.get('role')
+    phone = data.get('phone')
+    address = data.get('address')
+
     pool = await get_db_pool()
     if not pool:
-        await message.answer("⚠️ База данных недоступна. Попробуйте позже.")
+        await callback.message.answer("⚠️ База данных недоступна. Попробуйте позже.")
+        await state.clear()
         return
-    
+
     try:
         async with pool.acquire() as conn:
             await conn.execute(
-                "UPDATE users SET full_name = $1, phone = $2, address = $3, role = $4, is_registered = TRUE WHERE chat_id = $5",
-                name, phone, address, role, message.chat.id
+                "UPDATE users SET full_name = $1, phone = $2, address = $3, role = $4, "
+                "is_registered = TRUE, consent_given = TRUE, consent_date = NOW() "
+                "WHERE chat_id = $5",
+                name, phone, address, role, callback.message.chat.id
             )
     except Exception as e:
         print(f"Ошибка регистрации: {e!r}")
-        await message.answer("❌ Не удалось сохранить данные. Попробуйте ещё раз.")
+        await callback.message.answer("❌ Не удалось сохранить данные. Попробуйте ещё раз.")
+        await state.clear()
         return
-    
+
     await state.clear()
-    await log_action(message.chat.id, name, "register", f"Роль: {role}, Телефон: {phone}")
-    
+    await log_action(callback.message.chat.id, name, "register", f"Роль: {role}, Согласие ПДн: дано")
+
     role_text = "волонтёром 🤝" if role == 'volunteer' else "подопечным 👴"
     kb = get_volunteer_keyboard() if role == 'volunteer' else get_elderly_keyboard()
-    
-    await message.answer(
+
+    await callback.message.answer(
         f"✅ <b>Регистрация завершена, {esc(name)}!</b>\n\n"
         f"👤 Имя: {esc(name)}\n"
         f"📱 Телефон: {esc(phone)}\n"
         f"🏠 Адрес: {esc(address)}\n"
-        f"🎭 Роль: {role_text}\n\n"
+        f"🎭 Роль: {role_text}\n"
+        f"📋 Согласие на обработку ПДн: дано ✅\n\n"
         f"Теперь вам доступны все функции!\n"
         f"Используйте /help для просмотра списка.",
         reply_markup=kb,
@@ -592,7 +641,63 @@ async def process_address(message: types.Message, state: FSMContext):
     )
 
 
-# --- СОЗДАНИЕ ЗАЯВКИ (для подопечных) ---
+@dp.callback_query(F.data == "consent_no")
+async def process_consent_no(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await state.clear()
+    await callback.message.answer(
+        "❌ Регистрация отменена.\n\n"
+        "Без согласия на обработку персональных данных мы не можем предоставить доступ к сервису "
+        "в соответствии с 152-ФЗ.\n\n"
+        "Если вы передумаете, используйте /register.",
+        parse_mode="HTML"
+    )
+
+
+# --- УДАЛЕНИЕ ДАННЫХ (отзыв согласия) ---
+
+@dp.message(Command('delete_my_data'))
+async def cmd_delete_my_data(message: types.Message):
+    pool = await get_db_pool()
+    if not pool:
+        await message.answer("⚠️ База данных недоступна.")
+        return
+
+    try:
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT full_name, is_registered FROM users WHERE chat_id = $1",
+                message.chat.id
+            )
+
+            if not row or not row['is_registered']:
+                await message.answer("ℹ️ Вы не зарегистрированы в системе.")
+                return
+
+            name = row['full_name']
+
+            # Удаляем все данные пользователя
+            await conn.execute("DELETE FROM requests WHERE user_id = $1 OR volunteer_id = $1", message.chat.id)
+            await conn.execute("DELETE FROM activity_logs WHERE chat_id = $1", message.chat.id)
+            await conn.execute("DELETE FROM users WHERE chat_id = $1", message.chat.id)
+
+        await message.answer(
+            f"✅ <b>Ваши данные полностью удалены из системы.</b>\n\n"
+            f"Имя: {esc(name)}\n"
+            f"Telegram ID: {message.chat.id}\n\n"
+            f"Согласие на обработку персональных данных отозвано.\n"
+            f"Все заявки, логи и профиль удалены.\n\n"
+            f"Если вы хотите вернуться, используйте /register.",
+            parse_mode="HTML"
+        )
+
+        await log_action(message.chat.id, name, "delete_data", "Пользователь отозвал согласие и удалил данные")
+    except Exception as e:
+        await message.answer("❌ Произошла ошибка при удалении данных. Попробуйте позже.")
+        print(f"Ошибка удаления данных: {e!r}")
+
+
+# --- СОЗДАНИЕ ЗАЯВКИ ---
 
 @dp.message(Command('create'))
 @dp.message(F.text == BTN_CREATE_REQUEST)
@@ -603,8 +708,7 @@ async def cmd_create_request(message: types.Message, state: FSMContext):
     if role != 'elderly':
         await message.answer("⚠️ Создавать заявки могут только подопечные.")
         return
-    
-    # Выбор типа помощи через inline-кнопки
+
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=HELP_TYPES["products"], callback_data="type_products")],
         [InlineKeyboardButton(text=HELP_TYPES["pharmacy"], callback_data="type_pharmacy")],
@@ -641,7 +745,7 @@ async def process_description(message: types.Message, state: FSMContext):
     data = await state.get_data()
     help_type = data.get('help_type')
     description = message.text.strip()
-    
+
     if description.startswith("/"):
         await message.answer("Введите описание текстом или отправьте /cancel для отмены.")
         return
@@ -651,12 +755,12 @@ async def process_description(message: types.Message, state: FSMContext):
     if len(description) > 500:
         await message.answer("❌ Описание слишком длинное (макс. 500 символов).")
         return
-    
+
     pool = await get_db_pool()
     if not pool:
         await message.answer("⚠️ База данных недоступна.")
         return
-    
+
     try:
         async with pool.acquire() as conn:
             await conn.execute(
@@ -667,10 +771,10 @@ async def process_description(message: types.Message, state: FSMContext):
         print(f"Ошибка создания заявки: {e!r}")
         await message.answer("❌ Не удалось создать заявку.")
         return
-    
+
     await state.clear()
     await log_action(message.chat.id, message.from_user.first_name, "create_request", f"Тип: {help_type}")
-    
+
     await message.answer(
         f"✅ <b>Заявка создана!</b>\n\n"
         f"Тип: {HELP_TYPES[help_type]}\n"
@@ -688,12 +792,12 @@ async def process_description(message: types.Message, state: FSMContext):
 async def cmd_my_requests(message: types.Message):
     if not await check_registered(message):
         return
-    
+
     pool = await get_db_pool()
     if not pool:
         await message.answer("⚠️ База данных недоступна.")
         return
-    
+
     try:
         async with pool.acquire() as conn:
             rows = await conn.fetch(
@@ -701,11 +805,11 @@ async def cmd_my_requests(message: types.Message):
                 "WHERE user_id = $1 ORDER BY created_at DESC LIMIT 10",
                 message.chat.id
             )
-        
+
         if not rows:
             await message.answer("📭 У вас пока нет заявок.")
             return
-        
+
         text = "📋 <b>Ваши заявки:</b>\n\n"
         for row in rows:
             status_emoji = STATUS_EMOJI.get(row['status'], "❓")
@@ -714,7 +818,7 @@ async def cmd_my_requests(message: types.Message):
                 f"   📝 {esc(row['description'][:100])}\n"
                 f"   📅 {row['created_at'].strftime('%d.%m.%Y %H:%M')}\n\n"
             )
-        
+
         await send_long(message, text, parse_mode="HTML")
     except Exception as e:
         await report_error(message, "списка заявок", e)
@@ -729,12 +833,12 @@ async def cmd_available(message: types.Message):
     if role != 'volunteer':
         await message.answer("⚠️ Просматривать доступные заявки могут только волонтёры.")
         return
-    
+
     pool = await get_db_pool()
     if not pool:
         await message.answer("⚠️ База данных недоступна.")
         return
-    
+
     try:
         async with pool.acquire() as conn:
             rows = await conn.fetch("""
@@ -745,11 +849,11 @@ async def cmd_available(message: types.Message):
                 ORDER BY r.created_at DESC
                 LIMIT 10
             """)
-        
+
         if not rows:
             await message.answer("📭 Сейчас нет доступных заявок. Загляните позже!")
             return
-        
+
         text = "🔍 <b>Доступные заявки:</b>\n\n"
         for row in rows:
             text += (
@@ -760,14 +864,14 @@ async def cmd_available(message: types.Message):
                 f"   📝 {esc(row['description'][:100])}\n"
                 f"   📅 {row['created_at'].strftime('%d.%m.%Y %H:%M')}\n\n"
             )
-        
+
         text += "💡 Чтобы откликнуться, используйте /accept <ID заявки>"
         await send_long(message, text, parse_mode="HTML")
     except Exception as e:
         await report_error(message, "доступных заявок", e)
 
 
-# --- ОТКЛИК НА ЗАЯВКУ (для волонтёров) ---
+# --- ОТКЛИК НА ЗАЯВКУ ---
 
 @dp.message(Command('accept'))
 async def cmd_accept(message: types.Message):
@@ -777,26 +881,25 @@ async def cmd_accept(message: types.Message):
     if role != 'volunteer':
         await message.answer("⚠️ Откликаться на заявки могут только волонтёры.")
         return
-    
+
     args = message.text.split()
     if len(args) < 2:
         await message.answer("❌ Формат: /accept <ID заявки>\nПример: <code>/accept 5</code>", parse_mode="HTML")
         return
-    
+
     try:
         request_id = int(args[1])
     except ValueError:
         await message.answer("❌ ID должен быть числом.")
         return
-    
+
     pool = await get_db_pool()
     if not pool:
         await message.answer("⚠️ База данных недоступна.")
         return
-    
+
     try:
         async with pool.acquire() as conn:
-            # Проверяем заявку
             row = await conn.fetchrow(
                 "SELECT status, user_id FROM requests WHERE id = $1", request_id
             )
@@ -806,13 +909,12 @@ async def cmd_accept(message: types.Message):
             if row['status'] != 'new':
                 await message.answer("⚠️ Эта заявка уже не доступна (в работе или выполнена).")
                 return
-            
-            # Откликаемся
+
             await conn.execute(
                 "UPDATE requests SET status = 'in_progress', volunteer_id = $1 WHERE id = $2",
                 message.chat.id, request_id
             )
-        
+
         new_level = await add_xp(message.chat.id, XP_ACCEPT_REQUEST)
         await message.answer(
             f"✅ <b>Вы откликнулись на заявку #{request_id}!</b>\n\n"
@@ -831,23 +933,23 @@ async def cmd_accept(message: types.Message):
 async def cmd_done_request(message: types.Message):
     if not await check_registered(message):
         return
-    
+
     args = message.text.split()
     if len(args) < 2:
         await message.answer("❌ Формат: /done <ID заявки>\nПример: <code>/done 5</code>", parse_mode="HTML")
         return
-    
+
     try:
         request_id = int(args[1])
     except ValueError:
         await message.answer("❌ ID должен быть числом.")
         return
-    
+
     pool = await get_db_pool()
     if not pool:
         await message.answer("⚠️ База данных недоступна.")
         return
-    
+
     try:
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -856,22 +958,20 @@ async def cmd_done_request(message: types.Message):
             if not row:
                 await message.answer("❌ Заявка не найдена.")
                 return
-            
-            # Проверка прав
+
             if message.chat.id != row['user_id'] and message.chat.id != row['volunteer_id'] and not is_admin(message.chat.id):
                 await message.answer("⛔ У вас нет прав завершить эту заявку.")
                 return
-            
+
             if row['status'] == 'done':
                 await message.answer("ℹ️ Эта заявка уже выполнена.")
                 return
-            
+
             await conn.execute(
                 "UPDATE requests SET status = 'done', completed_at = NOW() WHERE id = $1",
                 request_id
             )
-        
-        # Начисляем XP волонтёру
+
         if row['volunteer_id']:
             new_level = await add_xp(row['volunteer_id'], XP_COMPLETE_REQUEST)
             if new_level:
@@ -880,7 +980,7 @@ async def cmd_done_request(message: types.Message):
                     f"🎉 <b>Заявка #{request_id} выполнена!</b>\n{xp_message(XP_COMPLETE_REQUEST, new_level)}",
                     parse_mode="HTML"
                 )
-        
+
         await message.answer(f"✅ <b>Заявка #{request_id} отмечена как выполненная!</b>", parse_mode="HTML")
         await log_action(message.chat.id, message.from_user.first_name, "done_request", f"Request ID: {request_id}")
     except Exception as e:
@@ -894,16 +994,16 @@ async def cmd_done_request(message: types.Message):
 async def cmd_profile(message: types.Message):
     if not await check_registered(message):
         return
-    
+
     pool = await get_db_pool()
     if not pool:
         await message.answer("⚠️ База данных недоступна.")
         return
-    
+
     try:
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT full_name, username, phone, address, role, xp, level FROM users WHERE chat_id = $1",
+                "SELECT full_name, username, phone, address, role, xp, level, consent_given FROM users WHERE chat_id = $1",
                 message.chat.id
             )
             total_requests = await conn.fetchval(
@@ -913,14 +1013,16 @@ async def cmd_profile(message: types.Message):
                 "SELECT COUNT(*) FROM requests WHERE (user_id = $1 OR volunteer_id = $1) AND status = 'done'",
                 message.chat.id
             )
-        
+
         role_text = "🤝 Волонтёр" if row['role'] == 'volunteer' else "👴 Подопечный"
         xp = row['xp'] if row else 0
         level = level_for_xp(xp)
         progress, to_next = level_progress(xp)
         bar = "█" * (progress // 10) + "░" * (10 - progress // 10)
         to_next_text = f"до следующего: {to_next}" if to_next is not None else "максимальный уровень 🎉"
-        
+
+        consent_text = "✅ Дано" if row.get('consent_given') else "❌ Не дано"
+
         text = (
             f"╔══════════════════════════╗\n"
             f"        👤 <b>ВАШ ПРОФИЛЬ</b>\n"
@@ -929,22 +1031,24 @@ async def cmd_profile(message: types.Message):
             f"📱 <b>Телефон:</b> {esc(row['phone'])}\n"
             f"🏠 <b>Адрес:</b> {esc(row['address'])}\n"
             f"🎭 <b>Роль:</b> {role_text}\n"
+            f"📋 <b>Согласие на ПДн:</b> {consent_text}\n"
         )
-        
+
         if row['role'] == 'volunteer':
             text += (
                 f"🏆 <b>Уровень:</b> {level} — {get_title(level)}\n"
                 f"⭐ <b>XP:</b> {xp} ({to_next_text})\n"
                 f"📊 <b>Прогресс:</b> [{bar}] {progress}%\n\n"
             )
-        
+
         text += (
             f"📚 <b>Статистика:</b>\n"
             f"• Всего заявок: {total_requests or 0}\n"
             f"• Выполнено: {done_requests or 0}\n\n"
-            f"💡 Помогайте чаще, чтобы повышать уровень!"
+            f"💡 Помогайте чаще, чтобы повышать уровень!\n\n"
+            f"🗑️ Чтобы удалить все ваши данные, используйте /delete_my_data"
         )
-        
+
         await message.answer(text, parse_mode="HTML")
     except Exception as e:
         await report_error(message, "профиля", e)
@@ -959,25 +1063,25 @@ async def cmd_rating(message: types.Message):
     if not pool:
         await message.answer("⚠️ База данных недоступна.")
         return
-    
+
     try:
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT full_name, username, xp, level FROM users "
                 "WHERE is_registered = TRUE AND role = 'volunteer' ORDER BY xp DESC LIMIT 10"
             )
-        
+
         if not rows:
             await message.answer("🏆 Рейтинг волонтёров пока пуст. Зарегистрируйтесь как волонтёр!")
             return
-        
+
         medals = ["🥇", "🥈", "🥉"]
         text = "╔══════════════════════════╗\n   🏆 <b>ТОП-10 ВОЛОНТЁРОВ</b>\n╚══════════════════════════╝\n\n"
         for i, row in enumerate(rows):
             prefix = medals[i] if i < 3 else f"  {i + 1}."
             display_name = esc(row['full_name'])
             text += f"{prefix} <b>{display_name}</b>\n   ⭐ {row['xp']} XP • Уровень {row['level']} ({get_title(row['level'])})\n\n"
-        
+
         await message.answer(text, parse_mode="HTML")
     except Exception as e:
         await report_error(message, "рейтинга", e)
@@ -998,7 +1102,7 @@ async def cmd_levels(message: types.Message):
                     user_xp = row['xp']
         except Exception as e:
             print(f"Ошибка levels: {e}")
-    
+
     user_level = level_for_xp(user_xp)
     text = (
         "╔══════════════════════════╗\n"
@@ -1007,7 +1111,7 @@ async def cmd_levels(message: types.Message):
         "Помогайте подопечным, получайте XP и повышайте свой статус!\n\n"
         f"{levels_scale_text()}\n\n"
     )
-    
+
     if user_xp > 0:
         progress, to_next = level_progress(user_xp)
         bar = "█" * (progress // 10) + "░" * (10 - progress // 10)
@@ -1022,7 +1126,7 @@ async def cmd_levels(message: types.Message):
             f"📊 [{bar}] {progress}%\n"
             f"💡 {to_next_text}\n\n"
         )
-    
+
     text += (
         f"💰 <b>Как получить XP:</b>\n"
         f"• Создать заявку: +{XP_CREATE_REQUEST} XP\n"
@@ -1030,7 +1134,7 @@ async def cmd_levels(message: types.Message):
         f"• Выполнить заявку: +{XP_COMPLETE_REQUEST} XP\n\n"
         "💡 <i>Совет: регулярная помощь — ключ к званию Легенды добра!</i>"
     )
-    
+
     await message.answer(text, parse_mode="HTML")
 
 
@@ -1060,6 +1164,9 @@ async def cmd_help(message: types.Message):
         "• /profile — мой профиль\n"
         "• /rating — топ волонтёров\n"
         "• /levels — уровни и XP\n\n"
+        "🔒 <b>Персональные данные (152-ФЗ):</b>\n"
+        "• /delete_my_data — удалить все данные и отозвать согласие\n"
+        "• Политика: https://github.com/NARIKLARIK/donor-svet-bot/blob/main/PRIVACY_POLICY.md\n\n"
         f"📈 <b>Уровни:</b>\n{levels_scale_text()}\n\n"
         "💡 <b>Совет:</b> помогайте чаще, чтобы повышать уровень!"
     )
@@ -1081,7 +1188,7 @@ async def admin_stats(message: types.Message):
             total_requests = await conn.fetchval("SELECT COUNT(*) FROM requests")
             new_requests = await conn.fetchval("SELECT COUNT(*) FROM requests WHERE status = 'new'")
             done_requests = await conn.fetchval("SELECT COUNT(*) FROM requests WHERE status = 'done'")
-        
+
         text = (
             f"📊 <b>Статистика «Донор Света»:</b>\n\n"
             f"👥 Всего пользователей: <b>{total_users}</b>\n"
@@ -1305,7 +1412,7 @@ async def btn_back(message: types.Message):
 async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
     await ensure_user(message.chat.id, message.from_user.username or "anon", message.from_user.first_name)
-    
+
     if is_admin(message.chat.id):
         text = (
             f"╔══════════════════════════╗\n"
@@ -1319,7 +1426,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
         role = await get_user_role(message.chat.id)
         user_info = await get_user_info(message.chat.id)
         display_name = esc(user_info['full_name']) if user_info else esc(message.from_user.first_name)
-        
+
         if role == 'volunteer':
             text = (
                 f"╔══════════════════════════╗\n"
@@ -1359,7 +1466,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
             f"Используйте /help, чтобы узнать команды."
         )
         kb = get_elderly_keyboard()
-    
+
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
     await log_action(message.chat.id, message.from_user.username or "anon", "start")
 
