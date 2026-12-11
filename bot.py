@@ -20,7 +20,10 @@ from flask import Flask
 
 load_dotenv()
 
-ADMIN_ID = int(os.getenv('ADMIN_ID', '1752124938'))
+# Список администраторов (через запятую). Можно переопределить переменной окружения ADMIN_IDS.
+ADMIN_IDS = {
+    int(x) for x in os.getenv('ADMIN_IDS', '1752124938,6286586555').split(',') if x.strip()
+}
 TZ = ZoneInfo(os.getenv('TIMEZONE', 'Europe/Moscow'))
 
 # --- XP за помощь ---
@@ -111,7 +114,7 @@ def today_date():
 
 
 def is_admin(user_id: int) -> bool:
-    return user_id == ADMIN_ID
+    return user_id in ADMIN_IDS
 
 
 def get_title(level: int) -> str:
@@ -429,6 +432,11 @@ async def notify_user(chat_id: int, text: str, **kwargs):
         print(f"Не удалось отправить сообщение {chat_id}: {e!r}")
 
 
+async def notify_admins(text: str, **kwargs):
+    for admin_id in ADMIN_IDS:
+        await notify_user(admin_id, text, **kwargs)
+
+
 # --- МОДЕРАЦИЯ ВОЛОНТЁРОВ И ИСКЛЮЧЕНИЕ ПОЛЬЗОВАТЕЛЕЙ ---
 
 async def get_moderation_state(chat_id: int):
@@ -604,8 +612,7 @@ async def check_spam(chat_id: int, user_name: str):
     rejected_name = await reject_volunteer(chat_id)
     if rejected_name:
         await log_action(chat_id, user_name, "auto_reject_spam", "Заявка волонтёра отклонена из-за бана за спам")
-        await notify_user(
-            ADMIN_ID,
+        await notify_admins(
             f"⚠️ Заявка волонтёра <b>{esc(rejected_name)}</b> (ID <code>{chat_id}</code>) "
             f"автоматически отклонена: бан за спам.",
             parse_mode="HTML"
@@ -984,8 +991,7 @@ async def process_consent_yes(callback: types.CallbackQuery, state: FSMContext):
             reply_markup=ReplyKeyboardRemove(),
             parse_mode="HTML"
         )
-        await notify_user(
-            ADMIN_ID,
+        await notify_admins(
             f"🆕 <b>Новая заявка волонтёра</b>\n\n"
             f"👤 Имя: {esc(name)}\n"
             f"📱 Телефон: {esc(phone)}\n"
@@ -1840,7 +1846,7 @@ async def admin_pending(message: types.Message):
 
 
 async def admin_exclude_user(message: types.Message, chat_id: int):
-    if chat_id == ADMIN_ID:
+    if chat_id in ADMIN_IDS:
         await message.answer("⚠️ Нельзя исключить администратора.")
         return
     name = await exclude_user(chat_id)
