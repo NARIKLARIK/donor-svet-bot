@@ -267,6 +267,7 @@ async def init_db():
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS xp INTEGER DEFAULT 0",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS level INTEGER DEFAULT 1",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+                    "ALTER TABLE requests ADD COLUMN IF NOT EXISTS pending_volunteer_id BIGINT",
                     # Модерация: существующие пользователи остаются активными и одобренными (DEFAULT TRUE
                     # заполняет старые строки), а новые волонтёры получают FALSE через SET DEFAULT.
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_approved BOOLEAN DEFAULT TRUE",
@@ -1318,7 +1319,7 @@ async def cmd_accept(message: types.Message):
 
     args = message.text.split()
     if len(args) < 2:
-        await message.answer("❌ Формат: /accept &lt;ID заявки&gt;\nПример: <code>/accept 5</code>", parse_mode="HTML")
+        await message.answer("❌ Формат: /accept <ID заявки>\nПример: <code>/accept 5</code>", parse_mode="HTML")
         return
 
     try:
@@ -1344,22 +1345,148 @@ async def cmd_accept(message: types.Message):
                 await message.answer("⚠️ Эта заявка уже не доступна (в работе или выполнена).")
                 return
 
+            # Вместо сразу "in_progress" — сохраняем pending_volunteer_id
             await conn.execute(
-                "UPDATE requests SET status = 'in_progress', volunteer_id = $1 WHERE id = $2",
+                "UPDATE requests SET pending_volunteer_id = $1 WHERE id = $2",
                 message.chat.id, request_id
             )
 
-        new_level = await add_xp(message.chat.id, XP_ACCEPT_REQUEST)
-        await message.answer(
-            f"✅ <b>Вы откликнулись на заявку #{request_id}!</b>\n\n"
-            f"Свяжитесь с подопечным по телефону из списка доступных заявок.\n"
-            f"{xp_message(XP_ACCEPT_REQUEST, new_level)}",
+        # Уведомляем подопечного
+        volunteer_info = await get_user_info(message.chat.id)
+        volunteer_name = volunteer_info['full_name'] if volunteer_info else "Неизвестно"
+        
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Принять волонтёра", callback_data=f"accept_volunteer:{request_id}"),
+                InlineKeyboardButton(text="❌ Отклонить", callback_data=f"reject_volunteer:{request_id}")
+            ]
+        ])
+        
+        await bot.send_message(
+            row['user_id'],
+            f"🔔 <b>На вашу заявку #{request_id} откликнулся волонтёр!</b>\n\n"
+            f"👤 Имя: {esc(volunteer_name)}\n\n"
+            f"Примите или отклоните волонтёра:",
+            reply_markup=kb,
             parse_mode="HTML"
         )
-        await log_action(message.chat.id, message.from_user.first_name, "accept_request", f"Request ID: {request_id}")
+        
+        await message.answer(
+            f"✅ <b>Вы откликнулись на заявку #{request_id}!</b>\n\n"
+            f"Подопечный получил уведомление и подтвердит ваш отклик.\n"
+            f"Вы получите уведомление после решения подопечного.",
+            parse_mode="HTML"
+        )
+        await log_action(message.chat.id, message.from_user.first_name, "accept_request", f"Request ID: {request_id} (ожидает подтверждения)")
     except Exception as e:
         await report_error(message, "отклика на заявку", e)
 
+
+@dp.callback_query(F.data.startswith("accept_volunteer:"))
+async def process_accept_volunteer(callback: types.CallbackQuery):
+    """Подопечный принимает волонтёра."""
+    await callback.answer()
+    
+    request_id = int(callback.data.split(":")[1])
+    pool = await get_db_pool()
+    if not pool:
+        await callback.message.answer("⚠️ База данных недоступна.")
+        return
+    
+    try:
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT pending_volunteer_id, user_id FROM requests WHERE id = $1", request_id
+            )
+            if not row:
+                await callback.message.answer("❌ Заявка не найдена.")
+                return
+            
+            volunteer_id = row['pending_volunteer_id']
+            if not volunteer_id:
+                await callback.message.answer("⚠️ У заявки нет ожидающего волонтёра.")
+                return
+            
+            # Меняем статус на "in_progress"
+            await conn.execute(
+                "UPDATE requests SET status = 'in_progress', volunteer_id = $1, pending_volunteer_id = NULL WHERE id = $2",
+                volunteer_id, request_id
+            )
+        
+        # Уведомляем волонтёра
+        await bot.send_message(
+            volunteer_id,
+            f"✅ <b>Подопечный принял ваш отклик на заявку #{request_id}!</b>\n\n"
+            f"Свяжитесь с подопечным по телефону из списка заявок.\n"
+            f"После выполнения помощи используйте /done {request_id}",
+            parse_mode="HTML"
+        )
+        
+        # Начисляем XP волонтёру
+        new_level = await add_xp(volunteer_id, XP_ACCEPT_REQUEST)
+        
+        await callback.message.edit_text(
+            f"✅ <b>Вы приняли волонтёра!</b>\n\n"
+            f"Заявка #{request_id} теперь в работе.\n"
+            f"Волонтёр получил уведомление.",
+            parse_mode="HTML"
+        )
+        
+        await log_action(callback.message.chat.id, "user", "accept_volunteer", f"Request ID: {request_id}, Volunteer ID: {volunteer_id}")
+    except Exception as e:
+        await callback.message.answer("❌ Ошибка при принятии волонтёра.")
+        print(f"Ошибка accept_volunteer: {e!r}")
+
+
+@dp.callback_query(F.data.startswith("reject_volunteer:"))
+async def process_reject_volunteer(callback: types.CallbackQuery):
+    """Подопечный отклоняет волонтёра."""
+    await callback.answer()
+    
+    request_id = int(callback.data.split(":")[1])
+    pool = await get_db_pool()
+    if not pool:
+        await callback.message.answer("⚠️ База данных недоступна.")
+        return
+    
+    try:
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT pending_volunteer_id FROM requests WHERE id = $1", request_id
+            )
+            if not row:
+                await callback.message.answer("❌ Заявка не найдена.")
+                return
+            
+            volunteer_id = row['pending_volunteer_id']
+            if not volunteer_id:
+                await callback.message.answer("⚠️ У заявки нет ожидающего волонтёра.")
+                return
+            
+            # Очищаем pending_volunteer_id, заявка остаётся "new"
+            await conn.execute(
+                "UPDATE requests SET pending_volunteer_id = NULL WHERE id = $1",
+                request_id
+            )
+        
+        # Уведомляем волонтёра
+        await bot.send_message(
+            volunteer_id,
+            f"❌ <b>Подопечный отклонил ваш отклик на заявку #{request_id}.</b>\n\n"
+            f"Вы можете откликнуться на другие доступные заявки.",
+            parse_mode="HTML"
+        )
+        
+        await callback.message.edit_text(
+            f"❌ <b>Вы отклонили волонтёра.</b>\n\n"
+            f"Заявка #{request_id} снова доступна для других волонтёров.",
+            parse_mode="HTML"
+        )
+        
+        await log_action(callback.message.chat.id, "user", "reject_volunteer", f"Request ID: {request_id}, Volunteer ID: {volunteer_id}")
+    except Exception as e:
+        await callback.message.answer("❌ Ошибка при отклонении волонтёра.")
+        print(f"Ошибка reject_volunteer: {e!r}")
 
 # --- ЗАВЕРШЕНИЕ ЗАЯВКИ ---
 
