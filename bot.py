@@ -1715,7 +1715,7 @@ async def admin_logs(message: types.Message):
 
 async def do_broadcast(message: types.Message, text_to_send: str):
     if not text_to_send:
-        await message.answer("Формат: /broadcast <текст>", parse_mode="HTML")
+        await message.answer("Формат: /broadcast &lt;текст&gt;", parse_mode="HTML")
         return
     pool = await get_db_pool()
     if not pool:
