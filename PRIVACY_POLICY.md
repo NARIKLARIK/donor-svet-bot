@@ -11,9 +11,9 @@
 
 ## 2. Оператор персональных данных
 
-**ФИО:** Венгер Артём  
-**Telegram:** @Wengerll 
-**Email:** artemvenger5386@gmail.com
+**ФИО:** Злата Шаповалова
+**Telegram:** @zlatavin25
+**Email:** defoldhgiyrm9865@gmail.com
 
 ## 3. Цели обработки персональных данных
 
@@ -81,5 +81,5 @@
 
 По всем вопросам, связанным с обработкой персональных данных, обращайтесь:
 
-- Telegram: @Wengerll
-- Email: artemvenger5386@gmail.com
+- Telegram: @zlatavin25
+- Email: defoldhgiyrm9865@gmail.com
